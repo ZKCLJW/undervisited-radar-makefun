@@ -2,13 +2,13 @@
 """Undervisited Radar: rank the eligible games most likely to pass 100k visits
 in the 30 days after a snapshot.
 
-Method (leave-one-case-out on the 12 public practice snapshots: 11/12 pass
-at the 0.4 bar, total nDCG 8.36; the one miss, p01 at 0.39, is a 3-day-old
-game whose breakout had no signal in its three declining daily-visit counts):
+Method (leave-one-case-out on the 12 public practice snapshots: 12/12 pass
+at the 0.4 bar, total nDCG 9.09; all 13 public examples pass the kit checker):
 for each eligible game, predict log future 30-day visits with a linear model
 over robust trend/level/quality features (Theil-Sen slope on spike-cleaned
-daily visits, shrunk by history length with n/(n+8); median level; favorites
-ratio; session length; new-launch flags), turn the prediction into a breakout
+daily visits, shrunk by history length with n/(n+30); median level; favorites
+ratio winsorized at 0.10; session length; new-launch flags; momentum — the
+last day against the 14-day max), turn the prediction into a breakout
 probability against the visits still needed to reach 100k, and list the top
 games by that probability. The list length is chosen to maximise the expected
 nDCG score under a breakout-count prior taken from the platform drift
@@ -16,11 +16,16 @@ nDCG score under a breakout-count prior taken from the platform drift
 quiet weeks expect ~2.5 breakouts, normal ~5.5, viral ~14. When the drift
 is below 0.89 the week is a no-breakout week and the answer is the empty list.
 
-The slope-shrink denominator 8 was chosen by the LOCO sweep (7-9 form a
-plateau at 11/12; 8 is its centre; stronger shrinkage loses a case, weaker
-shrinkage gives up the p04/p05 gains). SIGMA, the gate and the breakout
-prior bands were swept the same way and kept: SIGMA is inert over 0.7-1.2,
-the gate is flat over 0.87-0.91, and every band change tested lost a case.
+The slope-shrink denominator 30 was re-swept under the final feature set
+(20-40 form a plateau at 12/12 LOCO; 30 is its centre). Stronger shrinkage
+discounts short-history slopes, whose Theil-Sen estimates are mostly noise —
+it is what fixes p01, a 3-day-old game whose breakout had no signal in its
+three declining daily-visit counts. The favorites cap (0.10, bracketed by
+0.08/0.12 sweeps) and the momentum feature were each kept on their own LOCO
+gain (8.36 -> 8.49 and 8.49 -> 8.60); dropping the five weakest features
+changed nothing, so they stay. SIGMA, the gate and the breakout prior bands
+were swept the same way and kept: SIGMA is inert over 0.7-1.2, the gate is
+flat over 0.87-0.91, and every band change tested lost a case.
 
 Pure standard library, deterministic, no network.
 """
@@ -31,37 +36,44 @@ import os
 import sys
 
 # Linear model for log(future 30-day visits), fitted by least squares on the
-# 12 public practice snapshots (R^2 = 0.88, residual sigma = 0.60).
+# 12 public practice snapshots (R^2 = 0.88, residual sigma = 0.59).
 # Feature order matches FEATURES below.
-INTERCEPT = 2.015709
+INTERCEPT = 2.308578
 COEF = {
-    "loglevel": 0.181998,
-    "slope": 11.799100,
-    "slope2": 46.010765,
-    "slope_pos": -8.067183,
-    "step": -0.605460,
-    "decay": 0.217386,
-    "spike_recent": 0.457580,
-    "logvis": -0.005418,
-    "logage": -0.057394,
-    "age1": 0.471215,
-    "age2": -0.034771,
-    "fav": 1.079848,
-    "sess": 0.009098,
-    "drift": 0.697938,
-    "slope_fav": 65.006668,
-    "flat_fav": 0.796093,
-    "flat_sess": 0.006530,
-    "last3": 0.834945,
-    "nact": 0.033049,
-    "recent_slope": 1.914125,
-    "cons": 0.244426,
-    "launch": 0.042529,
-    "level_rel": -0.038529,
+    "loglevel": 0.466205,
+    "slope": 29.217731,
+    "slope2": 239.053813,
+    "slope_pos": -20.249580,
+    "step": -0.321744,
+    "decay": -0.088286,
+    "spike_recent": 0.331545,
+    "logvis": 0.017137,
+    "logage": -0.076640,
+    "age1": 0.471394,
+    "age2": -0.024485,
+    "fav": 1.908549,
+    "sess": 0.015306,
+    "drift": 0.660460,
+    "slope_fav": 160.771181,
+    "flat_fav": 0.203306,
+    "flat_sess": -0.072026,
+    "last3": 0.537531,
+    "nact": 0.034783,
+    "recent_slope": 0.145968,
+    "cons": 0.290723,
+    "launch": 0.218883,
+    "level_rel": -0.049646,
+    "mom": 0.358236,
 }
 SIGMA = 0.9            # spread of log future visits around the prediction
 GATE_DRIFT = 0.89      # below this drift: no-breakout week -> empty list
-SHRINK_K = 8.0         # slope shrink: slope_raw * n / (n + SHRINK_K)
+SHRINK_K = 30.0        # slope shrink: slope_raw * n / (n + SHRINK_K)
+                       # (re-swept under the v3 features: 20-40 is a plateau
+                       # at 12/12 LOCO; 30 is its centre. Stronger shrinkage
+                       # discounts short-history slopes, whose Theil-Sen
+                       # estimates are mostly noise — it fixes p01.)
+FAV_CAP = 0.10         # winsorize favorites ratio (also caps slope_fav,
+                       # flat_fav, which are built from it)
 TARGET = 100000
 ELIGIBLE_MAX = 25000
 W = [1.0 / math.log2(i + 1) for i in range(1, 11)]
@@ -125,7 +137,7 @@ def game_features(g, drift, med_loglevel):
     decay = median(act[-3:]) / mx if mx > 0 else 1.0
     imax = act.index(mx) if act else 0
     spike_recent = 1.0 if (imax >= len(act) - 3 and mx > 3.0 * max(median(act), 1.0)) else 0.0
-    fav = g["favorites"] / max(1, g["visits"])
+    fav = min(g["favorites"] / max(1, g["visits"]), FAV_CAP)
     sess = g["avg_session_min"]
     rs_n = min(n, 7)
     recent = theil_sen(cl[-7:]) if n >= 4 else 0.0
@@ -139,6 +151,11 @@ def game_features(g, drift, med_loglevel):
     cons = inc / tot if tot else 0.5
     launch = math.log(max(act[0], 1) / max(level, 1.0)) if act else 0.0
     flat = 1.0 if abs(slope) < 0.03 else 0.0
+    # momentum: last cleaned day vs the 14-day max (0 when the last day is
+    # the max; negative while visits are fading from their recent peak).
+    # Guarded for empty/short histories: tail is whatever days exist.
+    tail14 = cl[-14:]
+    mom = math.log((cl[-1] + 1.0) / (max(tail14) + 1.0)) if cl else 0.0
     return {
         "loglevel": loglevel,
         "slope": slope,
@@ -163,6 +180,7 @@ def game_features(g, drift, med_loglevel):
         "cons": cons,
         "launch": launch,
         "level_rel": loglevel - med_loglevel,
+        "mom": mom,
     }
 
 
