@@ -2,18 +2,25 @@
 """Undervisited Radar: rank the eligible games most likely to pass 100k visits
 in the 30 days after a snapshot.
 
-Method (fitted offline on the 12 public practice snapshots, leave-one-case-out
-10/12 passes at the 0.4 bar): for each eligible game, predict log future
-30-day visits with a linear model over robust trend/level/quality features
-(Theil-Sen slope on spike-cleaned daily visits, shrunk by history length;
-median level; favorites ratio; session length; new-launch flags), turn the
-prediction into a breakout probability against the visits still needed to
-reach 100k, and list the top games by that probability. The list length is
-chosen to maximise the expected nDCG score under a breakout-count prior
-taken from the platform drift (median second-half/first-half daily-visits
-ratio of established games): quiet weeks expect ~2.5 breakouts, normal
-~5.5, viral ~14. When the drift is below 0.89 the week is a no-breakout
-week and the answer is the empty list.
+Method (leave-one-case-out on the 12 public practice snapshots: 11/12 pass
+at the 0.4 bar, total nDCG 8.36; the one miss, p01 at 0.39, is a 3-day-old
+game whose breakout had no signal in its three declining daily-visit counts):
+for each eligible game, predict log future 30-day visits with a linear model
+over robust trend/level/quality features (Theil-Sen slope on spike-cleaned
+daily visits, shrunk by history length with n/(n+8); median level; favorites
+ratio; session length; new-launch flags), turn the prediction into a breakout
+probability against the visits still needed to reach 100k, and list the top
+games by that probability. The list length is chosen to maximise the expected
+nDCG score under a breakout-count prior taken from the platform drift
+(median second-half/first-half daily-visits ratio of established games):
+quiet weeks expect ~2.5 breakouts, normal ~5.5, viral ~14. When the drift
+is below 0.89 the week is a no-breakout week and the answer is the empty list.
+
+The slope-shrink denominator 8 was chosen by the LOCO sweep (7-9 form a
+plateau at 11/12; 8 is its centre; stronger shrinkage loses a case, weaker
+shrinkage gives up the p04/p05 gains). SIGMA, the gate and the breakout
+prior bands were swept the same way and kept: SIGMA is inert over 0.7-1.2,
+the gate is flat over 0.87-0.91, and every band change tested lost a case.
 
 Pure standard library, deterministic, no network.
 """
@@ -24,35 +31,37 @@ import os
 import sys
 
 # Linear model for log(future 30-day visits), fitted by least squares on the
-# 12 public practice snapshots. Feature order matches FEATURES below.
-INTERCEPT = 2.088788
+# 12 public practice snapshots (R^2 = 0.88, residual sigma = 0.60).
+# Feature order matches FEATURES below.
+INTERCEPT = 2.015709
 COEF = {
-    "loglevel": 0.072239,
-    "slope": 7.641623,
-    "slope2": 19.873922,
-    "slope_pos": -5.457284,
-    "step": -0.688244,
-    "decay": 0.235744,
-    "spike_recent": 0.501282,
-    "logvis": -0.017791,
-    "logage": -0.048193,
-    "age1": 0.486315,
-    "age2": -0.071781,
-    "fav": 1.429461,
-    "sess": 0.009528,
-    "drift": 0.715016,
-    "slope_fav": 46.468615,
-    "flat_fav": 0.335844,
-    "flat_sess": -0.002844,
-    "last3": 0.936685,
-    "nact": 0.034952,
-    "recent_slope": 2.445487,
-    "cons": 0.210295,
-    "launch": -0.072711,
-    "level_rel": -0.018010,
+    "loglevel": 0.181998,
+    "slope": 11.799100,
+    "slope2": 46.010765,
+    "slope_pos": -8.067183,
+    "step": -0.605460,
+    "decay": 0.217386,
+    "spike_recent": 0.457580,
+    "logvis": -0.005418,
+    "logage": -0.057394,
+    "age1": 0.471215,
+    "age2": -0.034771,
+    "fav": 1.079848,
+    "sess": 0.009098,
+    "drift": 0.697938,
+    "slope_fav": 65.006668,
+    "flat_fav": 0.796093,
+    "flat_sess": 0.006530,
+    "last3": 0.834945,
+    "nact": 0.033049,
+    "recent_slope": 1.914125,
+    "cons": 0.244426,
+    "launch": 0.042529,
+    "level_rel": -0.038529,
 }
 SIGMA = 0.9            # spread of log future visits around the prediction
 GATE_DRIFT = 0.89      # below this drift: no-breakout week -> empty list
+SHRINK_K = 8.0         # slope shrink: slope_raw * n / (n + SHRINK_K)
 TARGET = 100000
 ELIGIBLE_MAX = 25000
 W = [1.0 / math.log2(i + 1) for i in range(1, 11)]
@@ -108,7 +117,7 @@ def game_features(g, drift, med_loglevel):
     level = median(cl[-5:])
     loglevel = math.log(max(level, 1.0))
     slope_raw = theil_sen(cl)
-    slope = clip(slope_raw * (n / (n + 4.0)), -0.10, 0.25)
+    slope = clip(slope_raw * (n / (n + SHRINK_K)), -0.10, 0.25)
     last3 = median(cl[-3:]) if len(cl) >= 3 else level
     prev = median(cl[-7:-3]) if len(cl) >= 7 else median(cl[:max(1, len(cl) - 3)])
     step = math.log((last3 + 1.0) / (prev + 1.0))
